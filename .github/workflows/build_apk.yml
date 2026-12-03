@@ -25,7 +25,7 @@ jobs:
         run: |
           mkdir -p app/src/main/java/com/pure/magnet
 
-                    P1="https"
+          P1="https"
           P2="maven-central.storage-download"
           P3="googleapis"
           P4="com/maven2/"
@@ -151,6 +151,7 @@ jobs:
           import android.app.*
           import android.content.Intent
           import android.os.*
+          import java.util.concurrent.atomic.AtomicBoolean
           import androidx.core.app.NotificationCompat
           import org.libtorrent4j.*
           import org.libtorrent4j.alerts.*
@@ -160,6 +161,7 @@ jobs:
               private val sessionManager = SessionManager()
               private var currentHandle: TorrentHandle? = null
               private val binder = LocalBinder()
+              private val mainHandler = Handler(Looper.getMainLooper())
               private val trackers = listOf(
                   "udp://tracker.opentrackr.org:1337/announce",
                   "udp://open.stealth.si:80/announce",
@@ -171,6 +173,10 @@ jobs:
               }
 
               override fun onBind(intent: Intent?): IBinder = binder
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  return START_STICKY
+              }
 
               override fun onCreate() {
                   super.onCreate()
@@ -190,30 +196,62 @@ jobs:
               }
 
               fun startMagnet(magnetUri: String, onReady: (File) -> Unit) {
+                  val cleanUri = magnetUri.trim()
+                  if (!cleanUri.startsWith("magnet:?", ignoreCase = true)) {
+                      mainHandler.post { onReady(File("")) }
+                      return
+                  }
+
                   val saveDir = File(cacheDir, "stream_cache").apply { mkdirs() }
+                  val metadataHandled = AtomicBoolean(false)
                   sessionManager.addListener(object : AlertListener {
                       override fun types(): IntArray? = null
+
                       override fun alert(alert: Alert<*>) {
-                          if (alert.type() == AlertType.METADATA_RECEIVED) {
-                              val h = (alert as MetadataReceivedAlert).handle()
-                              currentHandle = h
-                              h.setSequentialDownload(true)
-                              val info = h.torrentFile()
-                              val n = info.numPieces()
-                              for (i in 0 until minOf(10, n)) h.piecePriority(i, Priority.TOP_PRIORITY)
-                              for (i in maxOf(0, n - 5) until n) h.piecePriority(i, Priority.TOP_PRIORITY)
-                              val files = info.files()
-                              var maxIdx = 0
-                              for (i in 0 until files.numFiles()) {
-                                  if (files.fileSize(i) > files.fileSize(maxIdx)) maxIdx = i
+                          if (alert.type() != AlertType.METADATA_RECEIVED || !metadataHandled.compareAndSet(false, true)) return
+                          val h = (alert as MetadataReceivedAlert).handle()
+                          currentHandle = h
+                          h.setSequentialDownload(true)
+                          val info = h.torrentFile()
+                          val pieceCount = info.numPieces()
+                          for (i in 0 until minOf(10, pieceCount)) h.piecePriority(i, Priority.TOP_PRIORITY)
+
+                          val files = info.files()
+                          if (files.numFiles() <= 0) return
+                          val videoExt = setOf("mp4", "mkv", "avi", "mov", "m4v", "webm", "ts")
+                          var selectedIndex = -1
+                          var selectedSize = -1L
+                          for (i in 0 until files.numFiles()) {
+                              val path = files.filePath(i)
+                              val ext = path.substringAfterLast('.', "").lowercase()
+                              val size = files.fileSize(i)
+                              if (ext in videoExt && size > selectedSize) {
+                                  selectedIndex = i
+                                  selectedSize = size
                               }
-                              onReady(File(saveDir, files.filePath(maxIdx)))
+                          }
+                          if (selectedIndex == -1) {
+                              for (i in 0 until files.numFiles()) {
+                                  if (files.fileSize(i) > selectedSize) {
+                                      selectedIndex = i
+                                      selectedSize = files.fileSize(i)
+                                  }
+                              }
+                          }
+                          if (selectedIndex >= 0) {
+                              val target = File(saveDir, files.filePath(selectedIndex))
+                              mainHandler.post { onReady(target) }
                           }
                       }
                   })
+
                   val suffix = trackers.joinToString("") { "&tr=$it" }
-                  val full = if (magnetUri.contains("&tr=")) magnetUri else magnetUri + suffix
-                  sessionManager.download(full, saveDir)
+                  val full = if (cleanUri.contains("&tr=", ignoreCase = true)) cleanUri else cleanUri + suffix
+                  try {
+                      sessionManager.download(full, saveDir)
+                  } catch (e: Exception) {
+                      mainHandler.post { onReady(File("")) }
+                  }
               }
 
               fun getStatus(): String {
@@ -248,6 +286,7 @@ jobs:
           import android.content.*
           import android.net.Uri
           import android.os.*
+          import java.util.concurrent.atomic.AtomicBoolean
           import android.widget.Toast
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.setContent
@@ -326,9 +365,18 @@ jobs:
                   Spacer(modifier = Modifier.height(12.dp))
                   Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                       Button(
-                          onClick = { if (text.isNotBlank()) onPlay(text.trim()) { videoFile = it } },
+                          onClick = {
+                              if (text.isBlank()) {
+                                  Toast.makeText(ctx, "请先粘贴 magnet 链接", Toast.LENGTH_SHORT).show()
+                              } else {
+                                  onPlay(text.trim()) {
+                                      if (it.path.isNotEmpty()) videoFile = it
+                                      else Toast.makeText(ctx, "磁力链接无效或任务启动失败", Toast.LENGTH_LONG).show()
+                                  }
+                              }
+                          },
                           modifier = Modifier.weight(1f)
-                      ) { Text("内置边下边播") }
+                      ) { Text("添加任务并尝试播放") }
                       OutlinedButton(
                           onClick = {
                               if (text.isBlank()) return@OutlinedButton
@@ -346,6 +394,7 @@ jobs:
                   Text(text = status, style = MaterialTheme.typography.bodyMedium)
                   Spacer(modifier = Modifier.height(16.dp))
                   videoFile?.let { file ->
+                      Text("提示：获取到文件元数据后会尝试打开本地文件；文件未下载完成时不保证可以立即播放。")
                       val player = remember(file) {
                           ExoPlayer.Builder(ctx).build().apply {
                               setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
