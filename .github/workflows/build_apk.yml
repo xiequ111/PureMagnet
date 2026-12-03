@@ -25,8 +25,12 @@ jobs:
         run: |
           mkdir -p app/src/main/java/com/pure/magnet
 
-          H_PART="maven-central.storage-download"
-          MIRROR="https://${H_PART}://"
+                    P1="https"
+          P2="maven-central.storage-download"
+          P3="googleapis"
+          P4="com/maven2/"
+          MIRROR="${P1}://${P2}.${P3}.${P4}"
+
 
           cat > settings.gradle.kts <<EOF
           pluginManagement {
